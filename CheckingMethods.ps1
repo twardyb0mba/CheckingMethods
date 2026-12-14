@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
     CheckingMethods.ps1 - whole-machine DLL audit (cheat / DLL sideloading / proxy DLL hunter)
 
