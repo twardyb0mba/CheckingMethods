@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 3.0
 <#
     CheckingMethods.ps1 - whole-machine DLL audit (cheat / DLL sideloading / proxy DLL hunter)
 
@@ -11,14 +11,21 @@
         planted system files). Generic unsigned DLLs in Program Files / AppData / Temp
         are counted but hidden unless you pass -ShowAll
       * detects:
-          - DLLs whose name matches a System32/SysWOW64 DLL but which sit outside the
-            system folders -> DLL search-order hijack / proxy DLL
-            (e.g. dwmapi.dll, version.dll, msimg32.dll, dwrite.dll, dxgi.dll in an app folder)
+          - DLLs whose name matches a REAL Windows DLL (present in the Windows image,
+            WinSxS) but which sit outside the system folders -> DLL search-order hijack /
+            proxy DLL (e.g. dwmapi.dll, version.dll, msimg32.dll, dwrite.dll, dxgi.dll)
+            Vendor DLLs merely dropped into System32 by a driver/installer are NOT treated
+            as system DLLs (no more 7z.dll / C-Media / OpenAL false positives)
           - PE analysis (exports, imports, strings) -> Verdict: PROXY DLL / CHEAT /
-            Suspicious / Clean, with a risk Score and indicator list
+            Suspicious / Clean, with a risk Score and indicator list; known frameworks
+            (Qt, FFmpeg, Blender, Unity/Mono managed, JVM runtime, CitizenFX, VST plugins,
+            Microsoft debugger redistributables, OpenIV / CodeWalker, ENB, Online-Fix crack)
+            are classified as Low / hidden instead of being scored by keyword noise
           - DLLs with a broken signature (BadDigest = file modified after signing)
           - unsigned DLLs in System32/SysWOW64 that are not part of the Windows image (WinSxS)
-            or whose SHA256 does not match any WinSxS copy of the same name (replaced / planted)
+            or whose SHA256 does not match any WinSxS copy of the same name (replaced / planted):
+            hijack-prone names (version.dll, dwmapi.dll, winmm.dll...) or files with malicious
+            indicators -> Critical; ordinary third-party vendor DLLs -> Medium, hidden
           - DLLs loaded into running processes that fail the same checks
           - packed / encrypted PE sections, embedded PE images and Microsoft impersonation
             (unsigned files claiming Microsoft in drop locations)
@@ -81,8 +88,9 @@ param(
     [switch]$SkipLoadedModules,
 
     # Minimum severity of reported findings (Critical/High/Medium/Low/Info).
+    # Default: High (show only Critical + High). Use -MinSeverity Low -ShowAll for full noise.
     [ValidateSet('Critical', 'High', 'Medium', 'Low', 'Info')]
-    [string]$MinSeverity = 'Low',
+    [string]$MinSeverity = 'High',
 
     # Report EVERYTHING, including generic unsigned DLL noise (Program Files, AppData, Temp, .node, etc.).
     [Alias('All')]
@@ -113,15 +121,42 @@ param(
 $ErrorActionPreference = 'Stop'
 $script:Started = Get-Date
 
+# Make web/remote one-liners work on older Windows (TLS 1.2 for GitHub/raw downloads)
+try {
+    $sp = [Net.ServicePointManager]::SecurityProtocol
+    if (($sp -band [Net.SecurityProtocolType]::Tls12) -eq 0) {
+        [Net.ServicePointManager]::SecurityProtocol = $sp -bor [Net.SecurityProtocolType]::Tls12
+    }
+} catch { }
+
 # when launched with -File a comma list "a,b" arrives as one string
 if ($Path) { $Path = @($Path | ForEach-Object { $_ -split ',' } | Where-Object { $_ -and $_.Trim() } | ForEach-Object { $_.Trim() }) }
 
-if (-not $OutputFolder) {
-    $OutputFolder = Join-Path ([Environment]::GetFolderPath('Desktop')) ('CheckingMethods_' + (Get-Date -Format 'yyyyMMdd_HHmmss'))
-}
-if (-not (Test-Path -LiteralPath $OutputFolder)) { New-Item -ItemType Directory -Path $OutputFolder -Force | Out-Null }
+# If launched from a one-liner (Invoke-Expression) there may be no script file path.
+# We keep execution in-memory friendly and only write reports to a safe local folder.
+$script:IsInteractiveSession = [Environment]::UserInteractive
+try { if ($Host -and $Host.Name -match 'ISE|ConsoleHost') { } } catch { }
 
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $OutputFolder) {
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    if (-not $desktop) { $desktop = Join-Path $env:USERPROFILE 'Desktop' }
+    if (-not $desktop) { $desktop = $env:TEMP }
+    $OutputFolder = Join-Path $desktop ('CheckingMethods_' + (Get-Date -Format 'yyyyMMdd_HHmmss'))
+}
+try {
+    if (-not (Test-Path -LiteralPath $OutputFolder)) { New-Item -ItemType Directory -Path $OutputFolder -Force | Out-Null }
+} catch {
+    $fallback = Join-Path $env:TEMP ('CheckingMethods_' + (Get-Date -Format 'yyyyMMdd_HHmmss'))
+    New-Item -ItemType Directory -Path $fallback -Force | Out-Null
+    $OutputFolder = $fallback
+}
+
+$isAdmin = $false
+try {
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+} catch {
+    $isAdmin = $false
+}
 
 # --- FiveM folders (main focus: cheats injected into FiveM) --------------------------
 $script:FiveMPrefixes = @(
@@ -168,12 +203,25 @@ $script:BadSysDllPrefixes = @(
 ) | ForEach-Object { $_.TrimEnd('\') + '\' }
 
 # known legitimate frameworks - string heuristics are meaningless for them (huge keyword corpus)
-$script:TrustedRx = [regex]'(?i)^(libcef|chrome_elf|gameassembly|mono-2\.0|icu|libglesv2|libegl|vulkan-1|dxcompiler|dxil|onnxruntime|directml|sqlite3|node\.dll|ffmpeg|swiftshader|d3dcompiler|nvngx|nvapi|amd_ags|openvr|steam_api|steamclient|tier0|vstdlib|physx|cefsharp|libvlc|avcodec|avformat|avutil|swscale|sentry)'
+$script:TrustedRx = [regex]'(?i)^(libcef|chrome_elf|gameassembly|mono-2\.0|icu|libglesv2|libegl|vulkan-1|dxcompiler|dxil|onnxruntime|directml|sqlite3|e_sqlite3|node\.dll|ffmpeg|swiftshader|d3dcompiler|nvngx|nvapi|amd_ags|openvr|steam_api|steamclient|tier0|vstdlib|physx|cefsharp|libvlc|avcodec|avfilter|avformat|avutil|swscale|sentry|qt\d|openimageio|openvdb|opensubdiv|alembic|oiio|opencolorio|citizenfx|usd|boost_)'
 # a trusted framework name only skips PE analysis when the version info names a real framework vendor
-$script:TrustedVendorRx = [regex]'(?i)Microsoft|Google|Mozilla|Unity|Xamarin|Epic Games|Valve|NVIDIA|AMD|Intel|Khronos|Python|JetBrains|Discord|Spotify|Red Hat|MSYS2|Cygwin|VideoLAN|SQLite|Sentry|Widevine|Apple|Adobe|CEF|Chromium|Electron|ANGLE|IL2CPP'
+$script:TrustedVendorRx = [regex]'(?i)Microsoft|Google|Mozilla|Unity|Xamarin|Epic Games|Valve|NVIDIA|AMD|Intel|Khronos|Python|JetBrains|Discord|Spotify|Red Hat|MSYS2|Cygwin|VideoLAN|SQLite|Sentry|Widevine|Apple|Adobe|CEF|Chromium|Electron|ANGLE|IL2CPP|Qt Company|Qt Project|FFmpeg|Blender|Academy Software Foundation|OpenImageIO|Mono|CitizenFX'
 
 # ReShade / DXVK files only exist under these names; anything else (dwrite.dll, version.dll...) is never whitelisted
 $script:ReshadeNames = @('dxgi.dll', 'd3d9.dll', 'd3d10.dll', 'd3d11.dll', 'd3d12.dll', 'opengl32.dll', 'vulkan-1.dll', 'd3d8.dll')
+
+# Names that are high-value DLL hijacking targets. A third-party file with one of these
+# names inside System32 is far more dangerous than, say, an audio driver's own helper DLL.
+$script:HijackNames = @(
+    'version.dll', 'dwmapi.dll', 'msimg32.dll', 'dwrite.dll', 'dxgi.dll', 'd3d9.dll',
+    'd3d10.dll', 'd3d11.dll', 'd3d12.dll', 'opengl32.dll', 'winmm.dll', 'dbghelp.dll',
+    'dbgcore.dll', 'dbgeng.dll', 'wininet.dll', 'winhttp.dll', 'secur32.dll', 'cryptbase.dll',
+    'mswsock.dll', 'uxtheme.dll', 'propsys.dll', 'comctl32.dll', 'comdlg32.dll',
+    'setupapi.dll', 'wintrust.dll', 'shlwapi.dll', 'userenv.dll', 'avrt.dll', 'dsound.dll',
+    'dinput8.dll', 'xinput1_3.dll', 'xinput9_1_0.dll', 'xinput1_4.dll', 'netapi32.dll',
+    'iphlpapi.dll', 'dnsapi.dll', 'wtsapi32.dll', 'pdh.dll', 'psapi.dll', 'mscoree.dll',
+    'mshtml.dll', 'urlmon.dll', 'ws2_32.dll', 'wsock32.dll', 'mpr.dll', 'ntlanman.dll'
+)
 
 # Kernel drivers with publicly known arbitrary read/write / MSR / physical-memory primitives (BYOVD)
 $script:KnownVulnDrivers = @(
@@ -607,6 +655,49 @@ public static class DllAudit
         List<string> missing = new List<string>();
         foreach (string n in want) { if (!found.Contains(n)) missing.Add(n); }
         return missing.ToArray();
+    }
+
+    // Wszystkie nazwy plikow .dll w drzewie (WinSxS) - budowane raz i cache'owane.
+    // Sluzy do odroznienia prawdziwych komponentow Windows od plikow, ktore jakis
+    // sterownik / instalator po prostu wrzucil do System32.
+    private static readonly object _treeLock = new object();
+    private static Dictionary<string, HashSet<string>> _treeNames = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+
+    public static HashSet<string> TreeFileNames(string root)
+    {
+        if (string.IsNullOrEmpty(root)) return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        lock (_treeLock)
+        {
+            HashSet<string> cached;
+            if (_treeNames.TryGetValue(root, out cached)) return cached;
+
+            HashSet<string> set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Stack<string> stack = new Stack<string>();
+            if (Directory.Exists(LongPath(root))) stack.Push(root);
+            while (stack.Count > 0)
+            {
+                string dir = stack.Pop();
+                try
+                {
+                    string[] subs = Directory.GetDirectories(LongPath(dir));
+                    for (int i = 0; i < subs.Length; i++)
+                    {
+                        string s = subs[i];
+                        if (s.StartsWith(@"\\?\")) s = s.Substring(4);
+                        stack.Push(s);
+                    }
+                }
+                catch { }
+                try
+                {
+                    string[] files = Directory.GetFiles(LongPath(dir), "*.dll");
+                    for (int i = 0; i < files.Length; i++) set.Add(Path.GetFileName(files[i]));
+                }
+                catch { }
+            }
+            _treeNames[root] = set;
+            return set;
+        }
     }
 
     // Dla kazdej nazwy sprawdza, czy w drzewie (WinSxS) istnieje plik o tej samej
@@ -1968,15 +2059,24 @@ if (-not $isAdmin) {
 
 # --- nazwy DLL, ktore wystepuja w System32 / SysWOW64 --------------------------------
 Write-Progress -Id 0 -Activity 'Preparing' -Status 'Indexing system DLL names...'
-$script:SysNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$script:SysNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($d in @("$env:windir\System32", "$env:windir\SysWOW64")) {
     if (Test-Path -LiteralPath $d) {
         foreach ($f in [System.IO.Directory]::EnumerateFiles($d, '*.dll')) { [void]$script:SysNames.Add([System.IO.Path]::GetFileName($f)) }
     }
 }
 
+# Real Windows components live in WinSxS. A file that merely sits in System32 (installed by an
+# audio driver, 7-Zip, a vendor tool...) must NOT be treated as a system DLL - otherwise every
+# such application looks like a "proxy DLL" false positive.
+$script:WinSxSNames = $null
+if (-not $SkipWinSxSCheck) {
+    Write-Progress -Id 0 -Activity 'Preparing' -Status 'Indexing Windows image (WinSxS) DLL names...'
+    try { $script:WinSxSNames = [DllAudit]::TreeFileNames("$env:windir\WinSxS") } catch { $script:WinSxSNames = $null }
+}
+
 # DLL redystrybuowalne - legalnie leza przy aplikacjach, nie traktujemy ich jako hijack
-$script:RedistRx = [regex]'(?i)^(api-ms-win-|ext-ms-|msvcp\d|msvcr\d|vcruntime\d|vccorlib\d|concrt\d|ucrtbase[d]?\.dll$|mfc\d|atl\d|vcomp\d|d3dcompiler_\d|d3dx\d|xinput\d|vulkan-1|dxcompiler|dxil|onnxruntime|directml|icu|libcef|chrome_elf|mono-2\.0|sqlite3|swiftshader|libegl|libglesv2|vk_swiftshader|nvngx)'
+$script:RedistRx = [regex]'(?i)^(api-ms-win-|ext-ms-|msvcp\d|msvcr\d|vcruntime\d|vccorlib\d|concrt\d|ucrtbase[d]?\.dll$|mfc\d|atl\d|vcomp\d|d3dcompiler_\d|d3dx\d|xinput\d|vulkan-1|dxcompiler|dxil|onnxruntime|directml|icu|libcef|chrome_elf|mono-2\.0|sqlite3|e_sqlite3|swiftshader|libegl|libglesv2|vk_swiftshader|nvngx)'
 
 # --- prefiksy sciezek ----------------------------------------------------------------
 $script:SysPrefixes = @(
@@ -2027,7 +2127,7 @@ if (-not $Path -or $Path.Count -eq 0) {
 #  Worker - classify one file
 # =====================================================================================
 $worker = {
-    param($WorkerId, $Queue, $Counters, $SysNames, $SysPrefixes, $UserPrefixes, $RedistRx, $Findings, $Source, $FiveMPrefixes, $FiveMPlugins, $FiveMBin, $FiveMOfficial, $FiveMBad, $FiveMAppRoot, $BadSysDirs, $TrustedRx, $TrustedVendorRx, $ReshadeNames)
+    param($WorkerId, $Queue, $Counters, $SysNames, $WinSxSNames, $SysPrefixes, $UserPrefixes, $RedistRx, $Findings, $Source, $FiveMPrefixes, $FiveMPlugins, $FiveMBin, $FiveMOfficial, $FiveMBad, $FiveMAppRoot, $BadSysDirs, $TrustedRx, $TrustedVendorRx, $ReshadeNames)
 
     $local = 0
     $item = $null
@@ -2057,7 +2157,12 @@ $worker = {
             $signedOk = $false
         }
 
-        $isSysName = $SysNames.Contains($name) -and -not $RedistRx.IsMatch($name)
+        # Only names that exist in the Windows image (WinSxS) are real system DLLs.
+        # A vendor DLL dropped into System32 by a driver/installer is not one of them.
+        $isProtectedSysName = $false
+        if ($WinSxSNames) { $isProtectedSysName = $WinSxSNames.Contains($name) }
+        else { $isProtectedSysName = $SysNames.Contains($name) }
+        $isSysName = $isProtectedSysName -and -not $RedistRx.IsMatch($name)
 
         $isSysPath = $false
         foreach ($p in $SysPrefixes) { if ($item.StartsWith($p, [StringComparison]::OrdinalIgnoreCase)) { $isSysPath = $true; break } }
@@ -2089,20 +2194,36 @@ $worker = {
         $isStore = $item.StartsWith("$env:ProgramFiles\WindowsApps\", [StringComparison]::OrdinalIgnoreCase)
 
         if ($status -eq 'BadDigest') {
-            $sev = 'Critical'
+            $sev = 'High'
+            if ($item -match '(?i)\\Windows\\|\\Temp\\|\\Downloads\\|\\Desktop\\') { $sev = 'Critical' }
             $reason = 'Signature does not match the file content (file modified after signing)'
             $signal = $true
+            # patched / cracked audio plugins are very common and unrelated to game cheats
+            if ($item -match '(?i)\\(VSTPlugins|VST3)\\') { $sev = 'Medium'; $signal = $false }
         }
         elseif ($status -eq 'Invalid') {
-            $sev = 'High'
+            # Broken/odd chains are common on legit files; keep as review-only unless other signals escalate it.
+            $sev = 'Medium'
             $reason = 'Signature present but invalid (chain / format error)'
-            $signal = $true
+            $signal = $false
         }
         elseif ($isSysName -and -not $isSysPath -and -not $isStore) {
+            # Name-collision alone is noisy (e.g. some apps ship proxies). Keep it visible
+            # only when the file is unsigned/untrusted AND sits in a user-writable/drop location,
+            # or when PE analysis later confirms a real proxy/cheat. This cuts false positives hard.
+            $isDropLocation = $false
+            foreach ($p in $UserPrefixes) { if ($item.StartsWith($p, [StringComparison]::OrdinalIgnoreCase)) { $isDropLocation = $true; break } }
             if ($status -eq 'Unsigned') {
-                $sev = 'High'
-                $reason = "Name matches system DLL '$name', file is unsigned and outside the system folders - proxy DLL / DLL sideloading candidate"
-                $signal = $true
+                if ($isDropLocation) {
+                    $sev = 'High'
+                    $reason = "Name matches system DLL '$name', file is unsigned and outside the system folders in a user-writable location - proxy DLL / DLL sideloading candidate"
+                    $signal = $true
+                }
+                else {
+                    $sev = 'Medium'
+                    $reason = "Name matches system DLL '$name', file is unsigned and outside the system folders - review manually (possible proxy DLL)"
+                    $signal = $false
+                }
             }
             elseif ($status -eq 'UntrustedRoot') {
                 $sev = 'High'
@@ -2141,13 +2262,24 @@ $worker = {
                 $reason = 'Cannot read / verify the file'
             }
             elseif ($inUser) {
-                $sev = 'High'
-                $reason = 'Unsigned file in a user-writable location'
-                # a module actually mapped into a running process straight from Temp / Downloads / Desktop
+                $isDropUser = ($item -match '(?i)\\Temp\\|\\Downloads\\|\\Desktop\\|\\Windows\\Tasks\\') -or ($item -match '^[A-Za-z]:\\Users\\[^\\]+\\[^\\]+\.dll$')
                 if ($Source -eq 'LoadedModule' -and $item -match '(?i)\\Temp\\|\\Downloads\\|\\Desktop\\') {
                     $sev = 'Critical'
                     $reason = 'Unsigned DLL loaded into a running process from a Temp / Downloads / Desktop folder - injection candidate'
                     $signal = $true
+                }
+                elseif ($isDropUser) {
+                    $sev = 'High'
+                    $reason = 'Unsigned file in a common drop location (Temp/Downloads/Desktop/Tasks)'
+                    $signal = $true
+                }
+                else {
+                    # AppData/ProgramData unsigned DLLs are extremely common; keep them low-noise.
+                    # Real threats still surface via PE/proxy/cheat detection, system-name collision,
+                    # loaded-module checks, or explicit bad locations.
+                    $sev = 'Medium'
+                    $reason = 'Unsigned file in a user-writable location (review manually if unexpected)'
+                    $signal = $false
                 }
             }
             else {
@@ -2204,8 +2336,25 @@ $worker = {
             # the file is plausibly sized and it is not sitting in a drop folder / FiveM plugin folder.
             # A few frameworks never carry version info (Unity GameAssembly, ANGLE, FFmpeg) - accept those by
             # name + realistic size only.
-            $vendorlessKnown = ($name -match '(?i)^(gameassembly\.dll|libglesv2\.dll|libegl\.dll|ffmpeg.*|avcodec.*|avformat.*|avutil.*|swscale.*|sqlite3\.dll)$') -and ($len -gt 500000)
+            $vendorlessKnown = ($name -match '(?i)^(gameassembly\.dll|libglesv2\.dll|libegl\.dll|ffmpeg.*|avcodec.*|avfilter.*|avformat.*|avutil.*|swscale.*|sqlite3\.dll|e_sqlite3\.dll|openimageio.*|openvdb.*|opensubdiv.*|alembic.*|oiio.*|opencolorio.*)$') -and ($len -gt 500000)
             $isTrustedFramework = $TrustedRx.IsMatch($name) -and (($TrustedVendorRx.IsMatch($company) -or $TrustedVendorRx.IsMatch($descr)) -or $vendorlessKnown) -and ($len -gt 100000) -and (-not $isFiveMPlugins) -and ($item -notmatch '(?i)\\Temp\\|\\Downloads\\|\\Desktop\\')
+
+            # Managed Unity/Mono/.NET assemblies: native keyword heuristics are meaningless there.
+            $isManaged = ($item -match '(?i)\\Managed\\[^\\]+\.dll$') -or ($item -match '(?i)\\Reference Assemblies\\|\\Microsoft SDKs\\|\\dotnet\\(shared|sdk|packs)\\|\\WindowsPowerShell\\|\\System\.Management\.Automation\\')
+            # Audio VST plugins: contain harmless anti-debug / copy-protection strings.
+            $isVstPlugin = ($item -match '(?i)\\(VSTPlugins|VST3)\\[^\\]+\.dll$')
+            # Java runtime DLLs shipped with the installed JRE/JDK.
+            $isJvmRuntime = ($item -match '(?i)\\java-runtime[^\\]*\\|\\(jdk|jre)[\d._-]*\\')
+            # CitizenFX / FiveM runtime copies (e.g. citizen\clr2\lib\mono) - legitimate client files.
+            $isCitizenRuntime = ($item -match '(?i)\\citizen\\clr2\\lib\\mono\\') -or (($item -match '(?i)\\citizen\\(clr2|common|resources)\\') -and (($company -match '(?i)CitizenFX|Mono|Microsoft') -or ($name -match '(?i)^(citizenfx|mono-)')))
+            # Microsoft debugger redistributables (dbgeng / dbgcore / dbghelp) shipped next to games / SDKs.
+            $isMicrosoftDebug = ($name -match '(?i)^(dbgeng|dbgcore|dbghelp|dbgmodel|dbgui|dbgshim)\.dll$') -and ($company -match '(?i)Microsoft')
+            # Known GTA / FiveM modding tools (OpenIV, CodeWalker).
+            $isModTool = ($company -match '(?i)New Technology Studio|CodeWalker|dexyfex') -or ($descr -match '(?i)OpenIV|CodeWalker') -or ($item -match '(?i)\\OpenIV\\|\\CodeWalker\\')
+            # ENB graphics mod (d3d11 proxy) - visual mod, not a cheat.
+            $isEnb = ($company -match '(?i)\bENB\b|ENBSeries') -or ($descr -match '(?i)ENBSeries')
+            # Online-Fix game crack loader (winmm proxy) - piracy component, not a cheat.
+            $isOnlineFix = ($company -match '(?i)Online-Fix') -or ($descr -match '(?i)DllLoader')
             # unsigned binary pretending to be Microsoft in its version info
             $isFakeMs = (-not $signedOk) -and ($status -ne 'Error') -and ($company -match '(?i)^Microsoft')
 
@@ -2220,13 +2369,25 @@ $worker = {
                 $signal = $true
             }
 
+            # unsigned DLL sitting directly in a user profile root (e.g. C:\Users\name\*.dll) is suspicious
+            if (-not $signedOk -and -not $isReshade -and -not $misplacedKind) {
+                $userRootDll = $false
+                if ($item -match '^(?i)[A-Za-z]:\\Users\\[^\\]+\\[^\\]+\.dll$') { $userRootDll = $true }
+                if ($userRootDll) {
+                    if (-not $sev -or $sev -eq 'Low' -or $sev -eq 'Medium' -or $sev -eq 'Info') { $sev = 'High' }
+                    $reason = 'Unsigned DLL sitting directly in a user profile root folder - unusual and worth checking'
+                    $signal = $true
+                }
+            }
+
             $verdict = ''
             $score = 0
             $overlap = 0.0
             $inds = ''
 
             # --- PE analysis: only unsigned / invalid-signature candidates, signed binaries are noise ---
-            if (-not $signedOk -and -not $isReshade -and -not $isMsysRuntime -and $status -ne 'Error' -and -not $isTrustedFramework) {
+            $skipPeAnalysis = $isReshade -or $isMsysRuntime -or $isTrustedFramework -or $isManaged -or $isVstPlugin -or $isJvmRuntime -or $isCitizenRuntime -or $isMicrosoftDebug -or $isModTool -or $isEnb -or $isOnlineFix
+            if (-not $signedOk -and -not $skipPeAnalysis -and $status -ne 'Error') {
                 $sysCmp = $null
                 if (-not $isSysPath -and $isSysName) {
                     $cand = Join-Path "$env:windir\System32" $name
@@ -2283,14 +2444,81 @@ $worker = {
             }
 
             # unsigned binary whose version info claims Microsoft -> impersonation.
-            # Only in drop locations (Temp/Downloads/Desktop, FiveM/CitizenFX, drive root) - Microsoft
-            # ships many legitimately unsigned SDK / interop / DirectX DLLs in Program Files and Windows.
-            $msDropLoc = $isFiveM -or ($item -match '(?i)\\Temp\\|\\Downloads\\|\\Desktop\\') -or ($item -match '^[A-Za-z]:\\[^\\]+\.dll$')
+            # Only in truly suspicious drop locations. Microsoft legitimately ships many unsigned
+            # SDK/interop/DirectX DLLs in Program Files and Windows - those are not flagged.
+            $msDropLoc = ($item -match '(?i)\\Temp\\|\\Downloads\\|\\Desktop\\') -or ($item -match '^[A-Za-z]:\\[^\\]+\.dll$') -or $isFiveMBad -or ($isFiveM -and -not $isFiveMOfficial -and -not $isFiveMBin)
+            $msHighContext = ($item -match '(?i)\\Temp\\|\\Downloads\\|\\Desktop\\') -or ($item -match '^[A-Za-z]:\\[^\\]+\.dll$') -or $isFiveMBad -or $isSysName
             if ($isFakeMs -and -not $isTrustedFramework -and $msDropLoc -and $verdict -ne 'CHEAT' -and $verdict -ne 'PROXY DLL' -and $verdict -ne 'Suspicious') {
                 $verdict = 'IMPERSONATION'
-                if (-not $sev -or $sev -eq 'Low' -or $sev -eq 'Medium' -or $sev -eq 'Info') { $sev = 'High' }
-                $reason = "Unsigned file claims '$company' in its version info - Microsoft impersonation"
-                $signal = $true
+                if ($msHighContext) {
+                    if (-not $sev -or $sev -eq 'Low' -or $sev -eq 'Medium' -or $sev -eq 'Info') { $sev = 'High' }
+                    $reason = "Unsigned file claims '$company' in its version info - possible Microsoft impersonation in a drop location"
+                    $signal = $true
+                }
+                else {
+                    $sev = 'Medium'
+                    $reason = "Unsigned file claims '$company' in its version info - review manually (low-confidence impersonation signal)"
+                    $signal = $false
+                }
+            }
+
+            # Legitimate frameworks / managed assemblies / known runtimes / game modding tools -> Low,
+            # hidden by default. Never applied to misplaced files or genuinely tampered signatures.
+            if (-not $misplacedKind -and $status -ne 'BadDigest' -and $verdict -ne 'CHEAT' -and $verdict -ne 'PROXY DLL' -and $verdict -ne 'IMPERSONATION') {
+                if ($isManaged) {
+                    $verdict = 'Managed assembly'
+                    $sev = 'Low'
+                    $reason = 'Managed .NET / Unity assembly - native cheat keyword heuristics do not apply'
+                    $signal = $false
+                }
+                elseif ($isVstPlugin) {
+                    $verdict = 'VST plugin'
+                    $sev = 'Low'
+                    $reason = 'Audio VST plugin - anti-debug / licensing strings are normal for copy-protected plugins'
+                    $signal = $false
+                }
+                elseif ($isJvmRuntime) {
+                    $verdict = 'JVM runtime'
+                    $sev = 'Low'
+                    $reason = 'Java runtime DLL (JRE / JDK) - legitimate runtime component'
+                    $signal = $false
+                }
+                elseif ($isCitizenRuntime) {
+                    $verdict = 'CitizenFX runtime'
+                    $sev = 'Low'
+                    $reason = 'CitizenFX / FiveM runtime component (mono / citizen folder) - legitimate client file'
+                    $signal = $false
+                }
+                elseif ($isMicrosoftDebug) {
+                    $verdict = 'Microsoft redistributable'
+                    $sev = 'Low'
+                    $reason = 'Microsoft debugger component (dbgeng/dbgcore/dbghelp) shipped with the application - legitimate redistributable'
+                    $signal = $false
+                }
+                elseif ($isModTool) {
+                    $verdict = 'MOD TOOL'
+                    $sev = 'Low'
+                    $reason = 'GTA / FiveM modding tool component (OpenIV / CodeWalker) - legitimate, not a cheat'
+                    $signal = $false
+                }
+                elseif ($isEnb) {
+                    $verdict = 'GRAPHICS MOD'
+                    $sev = 'Low'
+                    $reason = 'ENB graphics mod proxy DLL - visual mod, not a cheat'
+                    $signal = $false
+                }
+                elseif ($isOnlineFix) {
+                    $verdict = 'CRACK LOADER'
+                    $sev = 'Medium'
+                    $reason = 'Online-Fix game crack loader (DLL proxy) - piracy component, not a cheat'
+                    $signal = $false
+                }
+                elseif ($isTrustedFramework) {
+                    $verdict = 'Trusted framework'
+                    $sev = 'Low'
+                    $reason = 'Known legitimate framework / runtime (vendor matches, realistic size) - not analyzed with keyword heuristics'
+                    $signal = $false
+                }
             }
 
             # FiveM.app\bin is the official FiveM build - do not report generic noise from it
@@ -2387,7 +2615,7 @@ function Invoke-DllCheckPool {
     $threads = [Math]::Min($Throttle, [Math]::Max(1, $Files.Count))
     $queue = [DllAudit]::CreateQueue($Files)
     $counters = New-Object 'long[]' $threads
-    $findings = [System.Collections.Concurrent.ConcurrentQueue[object]]::new()
+    $findings = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
 
     $pool = [runspacefactory]::CreateRunspacePool(1, $threads)
     $pool.Open()
@@ -2401,6 +2629,7 @@ function Invoke-DllCheckPool {
         [void]$ps.AddArgument($queue)
         [void]$ps.AddArgument($counters)
         [void]$ps.AddArgument($script:SysNames)
+        [void]$ps.AddArgument($script:WinSxSNames)
         [void]$ps.AddArgument($script:SysPrefixes)
         [void]$ps.AddArgument($script:UserPrefixes)
         [void]$ps.AddArgument($script:RedistRx)
@@ -2472,7 +2701,7 @@ if (-not $SkipLoadedModules) {
         catch { }
     }
 
-    $extSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $extSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($e in $Extensions) { [void]$extSet.Add($e) }
 
     $exclArr = $excludes.ToArray()
@@ -2563,7 +2792,7 @@ Write-Host ''
 # =====================================================================================
 Write-Host '[+] Checking ServiceDll targets and EXE imports for missing (deleted) DLLs...' -ForegroundColor Cyan
 
-$knownNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$knownNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($f in $files) { [void]$knownNames.Add([System.IO.Path]::GetFileName($f)) }
 foreach ($n in $script:SysNames) { [void]$knownNames.Add($n) }
 # system components that are not .dll (winspool.drv, .ocx, .cpl, .sys, ...) - avoid false "missing DLL"
@@ -2612,10 +2841,12 @@ foreach ($exe in $exeFiles) {
         $key = ($exe + '|' + $d).ToLowerInvariant()
         if ($missingSeen.ContainsKey($key)) { continue }
         $missingSeen[$key] = $true
-        $sevM = 'Medium'
-        if ($exe -match '(?i)\\Temp\\|\\Downloads\\|\\Desktop\\') { $sevM = 'High' }
+        $sevM = 'Low'
+        $sigM = $false
+        if ($exe -match '(?i)\\Temp\\|\\Downloads\\|\\Desktop\\') { $sevM = 'High'; $sigM = $true }
+        elseif ($exe -match '(?i)\\FiveM\\|\\CitizenFX\\') { $sevM = 'Medium'; $sigM = $true }
         $all.Add([pscustomobject]@{
-            Severity = $sevM; Signal = $true; Status = 'Missing'; Verdict = 'MISSING DLL'; FiveM = $false
+            Severity = $sevM; Signal = $sigM; Status = 'Missing'; Verdict = 'MISSING DLL'; FiveM = $false
             Source = 'ImportTable'; FileName = [System.IO.Path]::GetFileName($exe); Path = $exe; Signer = ''; Company = ''; Describe = ''
             Reason = "EXE imports '$d' but that DLL does not exist anywhere on disk (deleted / removed)"
             Indicators = ''; Score = 0; Proxy = 0; LoadedBy = ''; SizeBytes = 0; LastWrite = $null; SHA256 = ''
@@ -2722,6 +2953,16 @@ if (-not $SkipExeScan) {
         try { $esig = [DllAudit]::CheckSignature($exe) } catch { }
         if (-not $esig) { continue }
         if ($esig.Status -eq 'Valid' -or $esig.Status -eq 'ValidCatalog') { continue }
+        # known GTA / FiveM modding tools (OpenIV, CodeWalker) are not cheats
+        $compL0 = ''
+        $descL0 = ''
+        try {
+            $viL0 = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+            $compL0 = [string]$viL0.CompanyName
+            $descL0 = [string]$viL0.FileDescription
+        }
+        catch { }
+        if (($compL0 -match '(?i)New Technology Studio|CodeWalker|dexyfex') -or ($descL0 -match '(?i)OpenIV|CodeWalker') -or ($exe -match '(?i)\\OpenIV\\|\\CodeWalker\\')) { continue }
         $lr = $null
         try { $lr = [PeScan]::AnalyzeLoader($exe) } catch { }
         if (-not $lr -or -not $lr.IsPe) { continue }
@@ -3120,13 +3361,28 @@ if (-not $SkipWinSxSCheck) {
     if ($coreSys.Count -gt 0) {
         Write-Host ("[+] Checking {0} unsigned system-folder files against the Windows image (WinSxS)..." -f $coreSys.Count) -ForegroundColor Cyan
         $names = @($coreSys | ForEach-Object { $_.FileName } | Select-Object -Unique)
-        $missing = [DllAudit]::MissingInTree("$env:windir\WinSxS", [string[]]$names)
-        $missSet = [System.Collections.Generic.HashSet[string]]::new([string[]]$missing, [StringComparer]::OrdinalIgnoreCase)
+        $missSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        if ($script:WinSxSNames) {
+            foreach ($n in $names) { if (-not $script:WinSxSNames.Contains($n)) { [void]$missSet.Add($n) } }
+        }
+        else {
+            $missing = [DllAudit]::MissingInTree("$env:windir\WinSxS", [string[]]$names)
+            foreach ($n in $missing) { [void]$missSet.Add($n) }
+        }
         foreach ($c in $coreSys) {
-            if ($missSet.Contains($c.FileName)) {
+            if (-not $missSet.Contains($c.FileName)) { continue }
+            if ($c.Verdict -eq 'CHEAT' -or $c.Verdict -eq 'PROXY DLL' -or $c.Verdict -eq 'IMPERSONATION') { continue }
+            $bn = ([string]$c.FileName).ToLowerInvariant()
+            $dangerous = ([string]$c.Indicators) -match '(?i)service DLL hijack|writes ServiceDll|embedded PE|kernel R/W|abuses a vulnerable kernel driver|manual map'
+            if (($script:HijackNames -contains $bn) -or $dangerous) {
                 $c.Severity = 'Critical'
                 $c.Signal = $true
-                $c.Reason = 'Unsigned file in a system folder that does NOT exist in the Windows image (WinSxS) - dropped from outside / planted. Check it manually!'
+                $c.Reason = "Unsigned file '$($c.FileName)' in a system folder that is NOT part of the Windows image (WinSxS) and has hijack / malicious indicators - planted / dropped file. Check it manually!"
+            }
+            else {
+                $c.Severity = 'Medium'
+                $c.Signal = $false
+                $c.Reason = 'Third-party DLL in a system folder, not part of the Windows image (WinSxS) - installed by a driver / application, not a Windows component. Low risk unless paired with hijack indicators.'
             }
         }
 
@@ -3210,7 +3466,8 @@ $sb = New-Object System.Text.StringBuilder
 [void]$sb.AppendLine(("Administrator: {0}" -f $isAdmin))
 [void]$sb.AppendLine(("Roots       : {0}" -f ($Path -join ', ')))
 [void]$sb.AppendLine(("DLL files   : {0:N0}" -f $files.Count))
-[void]$sb.AppendLine(("Mode        : {0}" -f $(if ($ShowAll) { 'all findings (-ShowAll)' } else { 'signal only (default)' })))
+[void]$sb.AppendLine(("Mode        : {0}" -f $(if ($ShowAll) { 'all findings (-ShowAll)' } else { 'Critical+High only (default, low-noise)' })))
+[void]$sb.AppendLine(("MinSeverity : {0}" -f $MinSeverity))
 [void]$sb.AppendLine(("Time        : {0:N1} min" -f ((Get-Date) - $script:Started).TotalMinutes))
 [void]$sb.AppendLine('')
 
@@ -3246,7 +3503,11 @@ foreach ($sev in @('Critical', 'High', 'Medium', 'Low', 'Info')) { $counts[$sev]
 foreach ($r in $report) { $counts[$r.Severity] = $counts[$r.Severity] + 1 }
 
 $sevColor = @{ Critical = 'Red'; High = 'Yellow'; Medium = 'DarkYellow'; Low = 'Gray'; Info = 'DarkGray' }
-foreach ($sev in @('Critical', 'High', 'Medium', 'Low', 'Info')) {
+$displaySevs = @('Critical', 'High')
+if ($ShowAll -or $MinSeverity -eq 'Medium' -or $MinSeverity -eq 'Low' -or $MinSeverity -eq 'Info') {
+    $displaySevs = @('Critical', 'High', 'Medium', 'Low', 'Info')
+}
+foreach ($sev in $displaySevs) {
     Write-Host ("  {0,-9}: {1,6}" -f $sev, $counts[$sev]) -ForegroundColor $sevColor[$sev]
 }
 $cheats = @($report | Where-Object { $_.Verdict -eq 'CHEAT' -or $_.Verdict -eq 'PROXY DLL' })
@@ -3315,11 +3576,12 @@ Write-Host ("   TXT : {0}" -f $txtPath) -ForegroundColor Green
 Write-Host ''
 Write-Host (" Finished in {0:N1} min." -f ((Get-Date) - $script:Started).TotalMinutes) -ForegroundColor DarkGray
 Write-Host ''
-Write-Host ' Note: by default only high-signal findings are reported (cheats, proxy DLLs,' -ForegroundColor DarkGray
-Write-Host ' EXE loaders, inline hooks, handles to FiveM, persistence, vulnerable drivers,' -ForegroundColor DarkGray
-Write-Host ' misplaced DLLs, tampered/planted system files). Generic unsigned DLLs are hidden' -ForegroundColor DarkGray
-Write-Host ' - use -ShowAll to see every unsigned DLL.' -ForegroundColor DarkGray
+Write-Host ' Note: default view is low-noise (Critical + High only). Medium/Low/Info are hidden to avoid' -ForegroundColor DarkGray
+Write-Host ' false-positive spam. Use -ShowAll or -MinSeverity Low for full details.' -ForegroundColor DarkGray
 Write-Host ''
+
+
+
 
 
 
